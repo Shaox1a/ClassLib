@@ -8,7 +8,6 @@ from urllib.request import Request, urlopen
 from django.conf import settings
 from django.core.files.storage import FileSystemStorage
 from . import kodo
-from botocore.exceptions import ClientError
 
 
 def _local():
@@ -41,8 +40,6 @@ def signed_upload(key):
 
 
 def signed_download(key, filename):
-    if settings.KODO_BUCKET:
-        return kodo.download_url(key, filename)
     url = _sign(key, 'sign/', {'expiresIn': 60}, 'signedURL')
     return url + '&download=' + quote(filename, safe='')
 
@@ -91,12 +88,7 @@ def delete(key):
 
 def open_file(key):
     if settings.KODO_BUCKET:
-        try:
-            return kodo.client().get_object(**kodo.address(key))['Body']
-        except ClientError as exc:
-            if exc.response['ResponseMetadata']['HTTPStatusCode'] == 404:
-                raise FileNotFoundError(key) from exc
-            raise OSError('KODO read failed') from exc
+        return kodo.read_object(key)['Body']
     if not settings.SUPABASE_URL:
         return _local().open(key, 'rb')
     try:

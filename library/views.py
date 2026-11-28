@@ -1,10 +1,11 @@
+import re
 from urllib.parse import urlencode
 from uuid import UUID
 
 from django.contrib import messages
 from django.conf import settings
 from django.core.paginator import Paginator
-from django.http import FileResponse, Http404, JsonResponse
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.clickjacking import xframe_options_sameorigin
@@ -18,7 +19,7 @@ from .models import File, Folder
 from .permissions import has_permission, library_permission_required
 from .search import search_library
 from .services import create_file, delete_file, delete_folder, open_download, preview_format
-from . import storage
+from . import kodo, storage
 from .browsing import sort_options
 from .welcome import SESSION_WELCOME_KEY, pick_welcome_message
 
@@ -245,9 +246,14 @@ def file_detail(request, file_id):
 @xframe_options_sameorigin
 def file_preview(request, file_id):
     document = get_object_or_404(File, pk=file_id)
-    _, content_type = preview_format(document.name, document.mime_type)
+    kind, content_type = preview_format(document.name, document.mime_type)
     if not content_type:
         raise Http404
+    if settings.KODO_BUCKET and kind == 'image':
+        response = redirect(kodo.image_url(document.storage_key))
+        response['Cache-Control'] = 'private, no-store'
+        response['Referrer-Policy'] = 'no-referrer'
+        return response
     try:
         stream = open_download(document.storage_key)
     except (FileNotFoundError, OSError) as exc:
@@ -261,7 +267,29 @@ def file_preview(request, file_id):
 @library_permission_required('download')
 def file_download(request, file_id):
     document = get_object_or_404(File, pk=file_id)
-    if settings.KODO_BUCKET or settings.SUPABASE_URL:
+    if settings.KODO_BUCKET:
+        # KODO's S3 domain forces its own attachment name. Send the final headers here.
+        byte_range = request.headers.get('Range', '')
+        if request.headers.get('If-Range') or not re.fullmatch(r'bytes=(?:[0-9]+-[0-9]*|-[0-9]+)', byte_range):
+            byte_range = None
+        try:
+            obj = kodo.read_object(document.storage_key, byte_range)
+        except FileNotFoundError as exc:
+            raise Http404('文件内容不存在。') from exc
+        except kodo.InvalidRange:
+            return HttpResponse(status=416, headers={'Content-Range': f'bytes */{document.size}',
+                                                     'Cache-Control': 'private, no-store'})
+        response = FileResponse(obj['Body'], as_attachment=True, filename=document.name,
+                                content_type='application/octet-stream',
+                                status=206 if 'ContentRange' in obj else 200)
+        response.block_size = 256 * 1024
+        response['Content-Length'] = obj['ContentLength']
+        response['Accept-Ranges'] = 'bytes'
+        if 'ContentRange' in obj:
+            response['Content-Range'] = obj['ContentRange']
+        response['Cache-Control'] = 'private, no-store'
+        return response
+    if settings.SUPABASE_URL:
         response = redirect(storage.signed_download(document.storage_key, document.name))
         response['Cache-Control'] = 'private, no-store'
         response['Referrer-Policy'] = 'no-referrer'

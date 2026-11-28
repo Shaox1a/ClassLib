@@ -1,8 +1,63 @@
+from io import BytesIO
+from urllib.parse import quote
 from unittest.mock import patch
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from accounts.models import User
 from .models import File, Folder
+from . import kodo
+
+
+@override_settings(KODO_BUCKET='classlib-test')
+class KodoFileDeliveryTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='reader')
+        folder = Folder.objects.create(name='资料')
+        self.doc = File.objects.create(folder=folder, uploader=self.user, name='原图.jpg',
+                                       mime_type='image/jpeg', storage_key='opaque-key', size=6)
+        self.client.force_login(self.user)
+        self.download = reverse('library:file_download', args=[self.doc.pk])
+        self.preview = reverse('library:file_preview', args=[self.doc.pk])
+
+    @patch('library.kodo.image_url', return_value='https://example.com/signed-image')
+    def test_image_preview_checks_permissions_before_signing(self, sign):
+        response = self.client.get(self.preview)
+        self.assertEqual(response['Location'], sign.return_value)
+        self.assertEqual(response['Cache-Control'], 'private, no-store')
+        self.assertEqual(response['Referrer-Policy'], 'no-referrer')
+        group = self.user.permission_group
+        group.can_download = False
+        group.save()
+        self.assertEqual(self.client.get(self.preview).status_code, 403)
+        self.assertEqual(self.client.get(self.download).status_code, 403)
+        sign.assert_called_once_with('opaque-key')
+
+    @patch('library.kodo.read_object')
+    def test_download_streams_with_current_display_name(self, read):
+        self.doc.name = '更名 100% (2).jpg'
+        self.doc.save()
+        body = BytesIO(b'abcdef')
+        read.return_value = {'Body': body, 'ContentLength': 6}
+        response = self.client.get(self.download)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Disposition'], "attachment; filename*=utf-8''" + quote(self.doc.name))
+        self.assertEqual(response['Content-Length'], '6')
+        self.assertEqual(b''.join(response.streaming_content), b'abcdef')
+        self.assertTrue(body.closed)
+        read.assert_called_once_with('opaque-key', None)
+
+    @patch('library.kodo.read_object')
+    def test_download_serves_requested_range(self, read):
+        read.return_value = {'Body': BytesIO(b'def'), 'ContentLength': 3, 'ContentRange': 'bytes 3-5/6'}
+        response = self.client.get(self.download, HTTP_RANGE='bytes=3-')
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response['Content-Range'], 'bytes 3-5/6')
+        self.assertEqual(b''.join(response.streaming_content), b'def')
+        read.assert_called_once_with('opaque-key', 'bytes=3-')
+        read.side_effect = kodo.InvalidRange
+        response = self.client.get(self.download, HTTP_RANGE='bytes=40-')
+        self.assertEqual(response.status_code, 416)
+        self.assertEqual(response['Content-Range'], 'bytes */6')
 
 
 @override_settings(KODO_BUCKET='classlib-test', SUPABASE_URL='')

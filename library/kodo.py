@@ -1,6 +1,5 @@
 """Qiniu KODO's authenticated S3 endpoint. Browser uploads are scoped to individual parts."""
 from functools import lru_cache
-from urllib.parse import quote
 
 import boto3
 from botocore.config import Config
@@ -24,10 +23,27 @@ def address(key):
     return {'Bucket': settings.KODO_BUCKET, 'Key': key}
 
 
-def download_url(key, name):
+def image_url(key):
+    return client().generate_presigned_url('get_object', Params=address(key), ExpiresIn=60)
+
+
+class InvalidRange(ValueError):
+    pass
+
+
+def read_object(key, byte_range=None):
     params = address(key)
-    params['ResponseContentDisposition'] = "attachment; filename*=UTF-8''" + quote(name, safe='')
-    return client().generate_presigned_url('get_object', Params=params, ExpiresIn=60)
+    if byte_range:
+        params['Range'] = byte_range
+    try:
+        return client().get_object(**params)
+    except ClientError as exc:
+        status = exc.response['ResponseMetadata']['HTTPStatusCode']
+        if status == 404:
+            raise FileNotFoundError(key) from exc
+        if status == 416:
+            raise InvalidRange from exc
+        raise OSError('KODO read failed') from exc
 
 
 def part_size(size):
